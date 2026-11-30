@@ -273,6 +273,7 @@ function CP.Have(id) return CP.BagCount(id) + CP.BankCount(id) end
 -- What a stack may spend: with "Только сумки" (db.bagsOnly) a regular stack — only what is in the bags right now
 -- (no reagent storage, no bank); otherwise, and a stack from "План по руде" (st.orePlan) — everything.
 function CP.HaveFor(st, id)
+	if st and st.farm then return CP.PocketCount(id) end -- "Фарм": always the bags only
 	if (st and st.orePlan) or not DB().bagsOnly then return CP.Have(id) end
 	return CP.PocketCount(id)
 end
@@ -280,6 +281,13 @@ end
 function CP.CraftHave(id)
 	if DB().bagsOnly then return CP.PocketCount(id) end
 	return CP.Have(id)
+end
+-- bank argument of CP.Take for a stack: "Фарм" — never the bank (false), "План по руде" — always (true),
+-- a regular stack — as "Только сумки" says (nil)
+function CP.BankFor(st)
+	if not st then return nil end
+	if st.farm then return false end
+	return st.orePlan and true or nil
 end
 -- Stock handed out between stacks: stock.bag (bags) / stock.bank (reagent storage + bank) = what is still free.
 -- Take — from the bags, then (bank) from the rest; returns how much was taken. Give — crafted surplus goes to the bags.
@@ -289,7 +297,7 @@ function CP.Take(stock, id, amt, bank)
 	if b[id] == nil then b[id] = CP.PocketCount(id); k[id] = CP.Have(id) - b[id] end
 	local use = math.min(b[id], amt)
 	b[id] = b[id] - use
-	if (bank or not DB().bagsOnly) and use < amt then
+	if (bank or (bank == nil and not DB().bagsOnly)) and use < amt then
 		local u = math.min(k[id], amt - use)
 		k[id] = k[id] - u
 		use = use + u

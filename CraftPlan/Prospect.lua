@@ -34,10 +34,10 @@ local function JewelRank()
 	return l and l.rank or 0
 end
 
--- ore the game refused at the current skill is skipped
+-- ore below the skill to prospect it, or that the game refused at the current skill, is skipped
 local function Usable(id)
 	local failAt = PDB().fail[id]
-	return GetItemCount(id) >= 5 and not (failAt and JewelRank() <= failAt)
+	return GetItemCount(id) >= 5 and JewelRank() >= (PROSPECT_REQ[id] or 0) and not (failAt and JewelRank() <= failAt)
 end
 
 -- Slot with a stack of 5+ ore
@@ -198,13 +198,19 @@ function CP.OreShort(ore)
 			end
 			return set
 		end
-		local function Reserve(o) return all.nodes[o] and all.nodes[o].gross or 0 end
+		local function Reserve(o) return CP.CraftNeed(o) end
 		for _, c in ipairs(CP.ProspectPlan(gems, true, PrefFor, Reserve)) do
 			if c.ore == ore then pros = c.need end
 		end
 	end
 	if craft + pros == 0 then return nil end
-	return math.max(0, craft + pros - CP.Have(ore))
+	-- "Фарм" counts the bags only: its shortage comes from its own tree, the rest — against bags and bank
+	local farm = CP.FarmStack()
+	local fi = farm and CP.IndexOf(farm)
+	local ft = fi and data.trees[fi]
+	local fn = ft and ft.nodes[ore]
+	local mine = CP.CraftNeed(ore)
+	return math.max(0, mine + pros - CP.Have(ore)) + (fn and fn.short or 0)
 end
 -- every gem prospecting gives (shared list — don't change it)
 function CP.ProspectGemList() Index(); return gemList end
@@ -261,10 +267,9 @@ end
 
 ----------------------------------------------------------------------------------------------
 -- Bar button (secure): right of the window icon, the bar leaves room for it (UI/Bar.lua)
--- How much ore the stacks need; free for prospecting = everything (bags + bank) minus that, no more than in the bags
+-- How much ore the stacks' crafts need (without "Фарм"); free for prospecting = everything (bags + bank) minus that, no more than in the bags
 local function StackNeed(id)
-	local n = CP.MergedAll().nodes[id]
-	return n and n.gross or 0
+	return CP.CraftNeed(id) -- "Фарм" is not reserved: farmed ore can be prospected
 end
 local function FreeOre(id)
 	local bags = GetItemCount(id)

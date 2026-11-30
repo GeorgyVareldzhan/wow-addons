@@ -152,6 +152,8 @@ Value = function(items)
 	return any and sum or nil
 end
 Gold = function(copper) return string.format("%dз", math.floor(copper / 10000 + 0.5)) end
+-- для CraftPlan («Поездки»): стоимость предметов поездки в меди по текущим ценам
+function MapPlusValue(items) return Value(items) end
 
 local text
 local function Show()

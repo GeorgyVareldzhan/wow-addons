@@ -1,13 +1,15 @@
 -- CraftPlan — окно «Поездки» справа от главного (на месте «Все рецепты», одно из двух): журнал
--- поездок за рудой из MapPlus (MapPlusDB.trips). Сверху список (по жилам в час), снизу выбранная:
--- время всего и в движении, жилы, руда, руда в час, все предметы из жил. Без MapPlus кнопки нет.
+-- поездок за рудой из MapPlus (MapPlusDB.trips). Сверху список по дате (новые первыми): сессия — строка
+-- с итогом и под ней её круги; снизу выбранная: время, жилы, руда, выручка, в час, все предметы из жил.
+-- Круги до появления сессий: подряд по одному маршруту с перерывом до GAP — тоже сессия. Без MapPlus кнопки нет.
 local CP = CraftPlan
 local W = CP.W
 
 local PW = 440
 local ROWH = 18
-local NROWS = 10   -- строк списка
-local NITEMS = 14  -- строк предметов
+local NROWS = 20   -- строк списка
+local NITEMS = 10  -- строк предметов
+local GAP = 300    -- секунд между кругами старых поездок, чтобы считать их одной сессией
 
 local f = CreateFrame("Frame", "CraftPlanTrips", CP.win)
 f:SetWidth(PW)
@@ -44,20 +46,65 @@ local function VeinsPerHour(t)
 	return math.floor((t.veins or 0) * 3600 / t.moving + 0.5)
 end
 
--- журнал по жилам в час, лучшие первыми; без оценки (меньше минуты) — в конце, новые первыми
+-- выручка по текущим ценам (MapPlus/Auctionator), иначе — записанная в конце круга
+local function Value(t)
+	local v = MapPlusValue and MapPlusValue(t.items)
+	return v or t.value
+end
+
+local function Gold(copper) return string.format("%dз", math.floor(copper / 10000 + 0.5)) end
+
+-- сессия из кругов: суммы и предметы
+local function Session(key, laps)
+	local s = { id = "S" .. key, laps = laps, start = laps[1].start, finish = 0, zone = laps[1].zone,
+		route = laps[1].route, veins = 0, ore = 0, moving = 0, items = {}, value = 0 }
+	for _, t in ipairs(laps) do
+		s.finish = math.max(s.finish, t.finish or 0)
+		s.veins, s.ore, s.moving = s.veins + (t.veins or 0), s.ore + (t.ore or 0), s.moving + (t.moving or 0)
+		for n, c in pairs(t.items or {}) do s.items[n] = (s.items[n] or 0) + c end
+		s.value = s.value + (Value(t) or 0)
+	end
+	if s.value == 0 then s.value = nil end
+	return s
+end
+
+-- строки списка: { obj = поездка или сессия, lap = номер круга в сессии }; по дате, новые первыми
 local function Sorted()
-	local src, list = Trips(), {}
-	for i = 1, #src do list[i] = src[i] end
-	table.sort(list, function(a, b)
-		local va, vb = VeinsPerHour(a), VeinsPerHour(b)
-		if va and vb and va ~= vb then return va > vb end
-		if (va == nil) ~= (vb == nil) then return va ~= nil end
-		return (a.start or 0) > (b.start or 0)
-	end)
+	local src, asc = Trips(), {}
+	for i = 1, #src do asc[i] = src[i] end
+	table.sort(asc, function(a, b) return (a.start or 0) < (b.start or 0) end)
+	local groups, order, keyOf, prev = {}, {}, {}, nil
+	for _, t in ipairs(asc) do
+		local key = t.session
+		if not key then
+			if t.route and prev and not prev.session and prev.route == t.route and prev.zone == t.zone
+				and (t.start or 0) - (prev.finish or 0) <= GAP then
+				key = keyOf[prev]
+			else
+				key = (t.route and "r" or "t") .. (t.start or 0)
+			end
+		end
+		keyOf[t] = key
+		local g = groups[key]
+		if not g then g = { key = key, laps = {} }; groups[key] = g; order[#order + 1] = g end
+		g.laps[#g.laps + 1] = t
+		if t.route then prev = t end -- поездка без маршрута между кругами цепочку не рвёт
+	end
+	table.sort(order, function(a, b) return (a.laps[1].start or 0) > (b.laps[1].start or 0) end)
+	local list = {}
+	for _, g in ipairs(order) do
+		if #g.laps > 1 or g.laps[1].session then
+			list[#list + 1] = { obj = Session(g.key, g.laps) }
+			for n, t in ipairs(g.laps) do list[#list + 1] = { obj = t, lap = n } end
+		else
+			list[#list + 1] = { obj = g.laps[1] }
+		end
+	end
 	return list
 end
 
-local sel -- выбранная поездка (таблица из журнала)
+local sel -- выбранная: поездка (таблица из журнала) или id сессии
+local shown -- то, что сейчас выбрано и показано снизу (поездка или сессия)
 local Refresh
 
 ----------------------------------------------------------------------------------------------
@@ -86,7 +133,7 @@ for i = 1, NROWS do
 	r.right:SetPoint("RIGHT", r, "RIGHT", -4, 0)
 	r.right:SetJustifyH("RIGHT")
 	r.left:SetPoint("RIGHT", r.right, "LEFT", -6, 0)
-	r:SetScript("OnClick", function(self) sel = self.trip; Refresh() end)
+	r:SetScript("OnClick", function(self) sel = self.trip.id or self.trip; Refresh() end)
 	r:SetScript("OnEnter", function(self)
 		local t = self.trip
 		if not (t and t.route) then return end
@@ -136,18 +183,29 @@ Refresh = function()
 	local n = #list
 	FauxScrollFrame_Update(sc, n, NROWS, ROWH)
 	local off = FauxScrollFrame_GetOffset(sc)
-	local found = false
-	for i = 1, n do if list[i] == sel then found = true end end
-	if not found then sel = list[1] end
+	local cur
+	for i = 1, n do
+		local o = list[i].obj
+		if o == sel or (o.id and o.id == sel) then cur = o end
+	end
+	if not cur and list[1] then cur = list[1].obj; sel = cur.id or cur end
 	for i = 1, NROWS do
 		local r = rows[i]
-		local t = list[off + i]
-		if t then
+		local e = list[off + i]
+		if e then
+			local t = e.obj
 			r.trip = t
-			r.left:SetText(string.format("%s - %s  %s", date("%d.%m %H:%M", t.start or 0), date("%H:%M", t.finish or 0), t.zone or "?"))
-			local vh = VeinsPerHour(t)
-			r.right:SetText(string.format("%d жил%s, %d руды", t.veins or 0, vh and (" (" .. vh .. "/ч)") or "", t.ore or 0))
-			if t == sel then r.sel:Show() else r.sel:Hide() end
+			if t.laps then
+				r.left:SetText(string.format("|cffffd100Сессия %s - %s, кругов %d|r", date("%d.%m %H:%M", t.start or 0),
+					date("%H:%M", t.finish or 0), #t.laps))
+			elseif e.lap then
+				r.left:SetText(string.format("     Круг %d  %s - %s", e.lap, date("%H:%M", t.start or 0), date("%H:%M", t.finish or 0)))
+			else
+				r.left:SetText(string.format("%s - %s  %s", date("%d.%m %H:%M", t.start or 0), date("%H:%M", t.finish or 0), t.zone or "?"))
+			end
+			local v = t.laps and t.value or Value(t)
+			r.right:SetText(string.format("%d жил, %d руды%s", t.veins or 0, t.ore or 0, v and (", " .. Gold(v)) or ""))
+			if t == cur then r.sel:Show() else r.sel:Hide() end
 			r:Show()
 		else
 			r.trip = nil
@@ -155,19 +213,23 @@ Refresh = function()
 		end
 	end
 	if n == 0 then empty:Show() else empty:Hide() end
-	local t = sel
+	shown = cur
+	local t = cur
 	if not t then
 		head:SetText("")
 		sum:SetText("")
 		for i = 1, NITEMS do items[i]:Hide() end
 		return
 	end
-	head:SetText((t.zone or "?") .. (t.route and (": " .. t.route) or ""))
+	head:SetText((t.laps and "Сессия: " or "") .. (t.zone or "?") .. (t.route and (": " .. t.route) or ""))
 	local ph = PerHour(t)
-	sum:SetText(string.format("%s - %s, всего %s, в движении %s\nЖил %d, руды %d%s",
+	local v = t.laps and t.value or Value(t)
+	sum:SetText(string.format("%s - %s, всего %s, в движении %s%s\nЖил %d, руды %d%s%s",
 		date("%d.%m %H:%M", t.start or 0), date("%H:%M", t.finish or 0),
-		HMS((t.finish or 0) - (t.start or 0)), HMS(t.moving), t.veins or 0, t.ore or 0,
-		ph and (string.format(", в час: жил %d, руды %d", VeinsPerHour(t), ph)) or "")
+		HMS((t.finish or 0) - (t.start or 0)), HMS(t.moving), t.laps and (", кругов " .. #t.laps) or "",
+		t.veins or 0, t.ore or 0, v and (", выручка " .. Gold(v)) or "",
+		ph and (string.format("\nВ час: жил %d, руды %d%s", VeinsPerHour(t), ph,
+			v and (", выручка " .. Gold(v * 3600 / t.moving)) or "")) or "")
 		.. (t.pts and string.format("\nТочек %d из %d (%d%%), жила на месте %d из %d (%d%%)", t.prog or t.passed or 0, t.pts,
 			math.floor((t.prog or t.passed or 0) * 100 / t.pts), t.found or 0, t.passed or 0,
 			(t.passed or 0) > 0 and math.floor((t.found or 0) * 100 / t.passed) or 0) or ""))
@@ -192,6 +254,39 @@ Refresh = function()
 		end
 	end
 end
+
+----------------------------------------------------------------------------------------------
+-- удаление выбранной поездки или сессии (все её круги и её итог в MapPlusDB.sessions)
+local function Remove(o)
+	local list = Trips()
+	local drop = {}
+	for _, t in ipairs(o.laps or { o }) do drop[t] = true end
+	for i = #list, 1, -1 do if drop[list[i]] then table.remove(list, i) end end
+	local key = o.laps and o.laps[1].session
+	local ss = key and MapPlusDB and MapPlusDB.sessions
+	if ss then for i = #ss, 1, -1 do if ss[i].start == key then table.remove(ss, i) end end end
+	sel = nil
+	Refresh()
+end
+
+StaticPopupDialogs["CRAFTPLAN_TRIP_DELETE"] = {
+	text = "Удалить %s?", button1 = YES, button2 = NO, timeout = 0, whileDead = 1, hideOnEscape = 1,
+	OnAccept = function(self, o) Remove(o or self.data) end,
+}
+
+local del = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+del:SetText("Удалить")
+del:SetWidth(80)
+del:SetHeight(22)
+del:SetPoint("RIGHT", close, "LEFT", -4, 0)
+del:SetScript("OnClick", function()
+	local o = shown
+	if not o then return end
+	local what = o.laps and string.format("сессию %s (кругов %d)", date("%d.%m %H:%M", o.start or 0), #o.laps)
+		or string.format("поездку %s", date("%d.%m %H:%M", o.start or 0))
+	local dlg = StaticPopup_Show("CRAFTPLAN_TRIP_DELETE", what)
+	if dlg then dlg.data = o end
+end)
 
 -- пока окно открыто — текущая поездка идёт, раз в 2 с перерисовать
 local acc = 0

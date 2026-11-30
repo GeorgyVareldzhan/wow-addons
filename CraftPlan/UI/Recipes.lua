@@ -56,7 +56,7 @@ local drop = W.Dropdown(f, "CraftPlanRecipesKind", 150, KINDS,
 local trainerCheck = W.Check(f, "CraftPlanRecipesTrainer", "Только у учителя",
 	function() return DB().apTrainer end,
 	function(v) DB().apTrainer = v or nil; ResetScroll(); CP.RefreshRecipes() end,
-	"Только изученные и те, что учит учитель профессии. Рецепты с торговцев, добычи и заданий скрыты. Рецепты из стека на правке видны всегда.")
+	"Только изученные и те, что учит учитель профессии. Рецепты с торговцев, добычи и заданий скрыты.")
 -- "Группировать": headers as in the profession window (gems, plate, mail ...); off by default
 local groupCheck = W.Check(f, "CraftPlanRecipesGroup", "Группировать",
 	function() return DB().apGroup end,
@@ -64,7 +64,7 @@ local groupCheck = W.Check(f, "CraftPlanRecipesGroup", "Группировать
 	"Разделы как в окне профессии. Изученные рецепты берут раздел из окна профессии (откройте его хотя бы раз), неизученные - по типу предмета. Щелчок по разделу сворачивает его.")
 -- "Класс" / "Ветка": hide gear the chosen class and talent tree would not use: armor — the main type (+ shield/relic
 -- where the tree uses them), weapons the tree wields, stats of its role (tank / physical / caster; by item stats when
--- the item is in the client cache). Cloaks, rings, trinkets and non-gear always stay; no item data — stays.
+-- the item is in the client cache). Cloaks, rings, necks, trinkets — by stats only; non-gear always stays; no item data — stays.
 local CLASSES = {
 	{ "WARRIOR", "Воин", { "Оружие", "Неистовство", "Защита" } },
 	{ "PALADIN", "Паладин", { "Свет", "Защита", "Возмездие" } },
@@ -126,24 +126,71 @@ local STAT = { -- GetItemStats keys: T tank, P physical, C caster (stamina, hit,
 	ITEM_MOD_MANA_REGENERATION_SHORT = "C", ITEM_MOD_POWER_REGEN0_SHORT = "C",
 }
 local OK = { tank = { T = true, P = true }, phys = { P = true }, caster = { C = true } }
+-- items not in the client cache: asked from the server a few at a time (a hidden tooltip), then the list is rebuilt
+local warmQ, warmAsked, warmGot = {}, {}, false
+local warmTip = CreateFrame("GameTooltip", "CraftPlanWarmTip", nil, "GameTooltipTemplate")
+local warm = CreateFrame("Frame")
+warm:Hide()
+local warmAcc, warmIdle = 0, 0
+warm:SetScript("OnUpdate", function(self, el)
+	warmAcc = warmAcc + el
+	if warmAcc < 0.25 then return end
+	warmAcc = 0
+	if #warmQ > 0 then
+		for _ = 1, 3 do
+			local id = table.remove(warmQ, 1)
+			if not id then break end
+			warmTip:SetOwner(WorldFrame, "ANCHOR_NONE")
+			warmTip:SetHyperlink("item:" .. id)
+			warmTip:Hide()
+		end
+		warmIdle, warmGot = 0, true
+	else
+		warmIdle = warmIdle + 1
+		if warmIdle >= 4 then -- a second after the last request: rebuild with the answers
+			self:Hide()
+			if warmGot then
+				warmGot = false
+				CP.DropCache() -- the list cache (listKey) is declared below; DropCache clears it (CP.OnDrop)
+				if f:IsShown() then CP.RefreshRecipes() end
+			end
+		end
+	end
+end)
+local function Warm(item)
+	if warmAsked[item] then return end
+	warmAsked[item] = true
+	warmQ[#warmQ + 1] = item
+	warm:Show()
+end
 local function StatsFit(item, role)
 	if not (role and GetItemStats) then return true end
 	local _, link = GetItemInfo(item)
 	local st = link and GetItemStats(link)
-	if not st then return true end -- not in the cache: keep
+	if not link then Warm(item) end
+	if not st then return true end -- not in the cache (yet): keep
+	local tank = false
 	for k in pairs(st) do
 		local c = STAT[k]
 		if c and not OK[role][c] then return false end
+		if c == "T" then tank = true end
 	end
-	return true
+	-- tank: only gear with a tank stat (defense, dodge, parry, block); plain strength gear is for damage dealers
+	return role ~= "tank" or tank
 end
-local function ForClass(item, cls, si)
+local ForClass
+ForClass = function(item, cls, si)
 	local v = item and item > 0 and CraftPlanItemType and CraftPlanItemType[item]
 	if not v then return true end -- no item data: keep
+	if not si and SPEC[cls] then -- "Все ветки": fits any tree of the class
+		for i = 1, #SPEC[cls] do if ForClass(item, cls, i) then return true end end
+		return false
+	end
 	local spec = si and SPEC[cls] and SPEC[cls][si]
 	local cl, sub, inv = math.floor(v / 10000), math.floor(v / 100) % 100, v % 100
 	if cl == 4 then
-		if sub == 0 or inv == 16 or not ARMOR[cls] then return true end -- rings, trinkets, shirts; cloaks
+		if not ARMOR[cls] then return true end
+		if sub == 0 or inv == 16 then return StatsFit(item, spec and spec[1]) end -- rings, necks, trinkets, cloaks: by stats only
 		if sub == 6 and spec and not spec[3] then return false end -- shield: spec without one
 		return (ARMOR[cls][sub] and StatsFit(item, spec and spec[1])) or false
 	elseif cl == 2 then
@@ -153,6 +200,34 @@ local function ForClass(item, cls, si)
 	end
 	return true
 end
+-- required level of the product: "Ур. мин - макс" (empty — no bound); items without a level requirement stay
+local lvLbl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+lvLbl:SetText("Ур.")
+local lvDash = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+lvDash:SetText("-")
+local function LvBox(name, key)
+	local b = CreateFrame("EditBox", name, f, "InputBoxTemplate")
+	b:SetAutoFocus(false)
+	b:SetNumeric(true)
+	b:SetMaxLetters(2)
+	b:SetWidth(24)
+	b:SetHeight(20)
+	b:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+	b:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	b:SetScript("OnEditFocusGained", function(self) self.focus = true end)
+	b:SetScript("OnEditFocusLost", function(self) self.focus = nil end)
+	b:SetScript("OnTextChanged", function(self)
+		local v = tonumber(self:GetText() or "")
+		if DB()[key] ~= v then
+			DB()[key] = v
+			ResetScroll()
+			if f:IsShown() then CP.RefreshRecipes() end
+		end
+	end)
+	return b
+end
+local lvMin = LvBox("CraftPlanRecipesLvMin", "apLvMin")
+local lvMax = LvBox("CraftPlanRecipesLvMax", "apLvMax")
 -- sort: by skill (default), item level, required level
 local SORTS = { { "skill", "По навыку" }, { "ilvl", "Ур. предмета" }, { "req", "Треб. уровень" } }
 local sortDrop = W.Dropdown(f, "CraftPlanRecipesSort", 100, SORTS,
@@ -564,10 +639,19 @@ local function Levels(item)
 	end
 end
 
+-- required level within [lmin, lmax]; unknown (not in the cache yet — Levels asks the server) or none — stays
+local function LevelFits(item, lmin, lmax)
+	if not (lmin or lmax) then return true end
+	local _, rl = Levels(item)
+	if not rl or rl <= 1 then return true end
+	return (not lmin or rl >= lmin) and (not lmax or rl <= lmax)
+end
+
 local function List(prof, rank)
 	local group = DB().apGroup
 	local mode = DB().apSort
-	local key = prof .. "|" .. rank .. "|" .. (DB().apKind or "skill") .. "|" .. (DB().apTrainer and "t" or "") .. "|" .. query .. (group and "|g" or "") .. "|" .. (mode or "") .. "|" .. (DB().apCls or "") .. (DB().apSpec or "")
+	local lmin, lmax = DB().apLvMin, DB().apLvMax
+	local key = prof .. "|" .. rank .. "|" .. (DB().apKind or "skill") .. "|" .. (DB().apTrainer and "t" or "") .. "|" .. query .. (group and "|g" or "") .. "|" .. (mode or "") .. "|" .. (DB().apCls or "") .. (DB().apSpec or "") .. "|" .. (lmin or "") .. "-" .. (lmax or "")
 	if listMemo and listKey == key then return listMemo end
 	local sk = CP.SKILL_ID[prof]
 	local set = KSET[DB().apKind or "skill"]
@@ -577,9 +661,10 @@ local function List(prof, rank)
 	for _, rec in ipairs(CP.Recipes(sk)) do
 		local kind = CP.KindAt(rec.y, rec.g, rank)
 		local cnt = CP.CountIn(sk, rec.name)
-		if (cnt > 0 or set:find(LETTER[kind], 1, true)) and (query == "" or LowerName(rec.name):find(query, 1, true)) then
+		-- all filters together (AND): search, skill colour, trainer, class/tree, required level
+		if set:find(LETTER[kind], 1, true) and (query == "" or LowerName(rec.name):find(query, 1, true)) then
 			local known = CP.KnownRecipe(prof, rec.name) and true
-			if cnt > 0 or ((not trainerOnly or AtTrainer(sk, prof, rec.name, known)) and (not cls or ForClass(rec.item, cls, si))) then
+			if (not trainerOnly or AtTrainer(sk, prof, rec.name, known)) and (not cls or ForClass(rec.item, cls, si)) and LevelFits(rec.item, lmin, lmax) then
 				out[#out + 1] = { rec = rec, prof = prof, kind = kind, count = cnt, known = known, req = CP.LearnReq(sk, rec.name) }
 			end
 		end
@@ -679,7 +764,7 @@ function CP.RefreshRecipes()
 	for _, p in ipairs(profs) do if p == cur then okCur = true end end
 	if not okCur then cur = profs[1]; db.apProfName = cur end
 	local _, editSi = CP.Editing()
-	target:SetText(editSi and ("|cffffd200в Стек " .. CP.StackNum(editSi) .. "|r") or "")
+	target:SetText(editSi and ("|cffffd200в " .. (CP.Goal().stacks[editSi].farm and "Фарм" or ("Стек " .. CP.StackNum(editSi))) .. "|r") or "")
 	-- profession buttons
 	local x, y = 16, -44
 	for i, p in ipairs(profs) do
@@ -728,6 +813,16 @@ function CP.RefreshRecipes()
 	specDrop:SetPoint("LEFT", clsDrop, "RIGHT", -24, 0)
 	specDrop.Refresh()
 	if DB().apCls then specDrop:Show() else specDrop:Hide() end
+	lvLbl:ClearAllPoints()
+	lvLbl:SetPoint("LEFT", DB().apCls and specDrop or clsDrop, "RIGHT", -6, 2)
+	lvMin:ClearAllPoints()
+	lvMin:SetPoint("LEFT", lvLbl, "RIGHT", 8, 0)
+	lvDash:ClearAllPoints()
+	lvDash:SetPoint("LEFT", lvMin, "RIGHT", 2, 0)
+	lvMax:ClearAllPoints()
+	lvMax:SetPoint("LEFT", lvDash, "RIGHT", 8, 0)
+	if not lvMin.focus then lvMin:SetText(DB().apLvMin and tostring(DB().apLvMin) or "") end
+	if not lvMax.focus then lvMax:SetText(DB().apLvMax and tostring(DB().apLvMax) or "") end
 	y = y - 30
 	sc:SetPoint("TOPLEFT", f, "TOPLEFT", 16, y)
 	curProf, curRank = cur, cur and lines[cur].rank

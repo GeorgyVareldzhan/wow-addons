@@ -157,7 +157,7 @@ function CP.StackOrder()
 	if stackOrder then return stackOrder end
 	local g, order, keys = CP.Goal(), {}, {}
 	for si, st in ipairs(g.stacks) do
-		local k = 9999
+		local k = st.farm and 1e9 or 9999 -- "Фарм" goes last: the real stacks take the stock first
 		for _, x in ipairs(CP.Entries(st)) do k = math.min(k, CP.LearnReq(x.rec.sk, x.rec.name) or x.rec.y) end
 		order[#order + 1] = si
 		keys[si] = k
@@ -209,11 +209,23 @@ local function BuildStack(si, st, stock)
 		end
 		return n
 	end
+	-- "Фарм": goal minus what was looted since it was set (Farm.lua) — not the bags, nothing taken from the stock
+	if st.farm then
+		for id, n in pairs(st.add) do
+			if n > 0 then
+				local got = st.got and st.got[id] or 0
+				t.nodes[id] = { id = id, gross = n, made = 0, short = math.max(0, n - got), have = math.min(got, n),
+					parents = { ["s" .. si .. "add"] = n }, kids = {}, kidSet = {} }
+				t.ord[#t.ord + 1] = id
+			end
+		end
+		return t
+	end
 	local function Need(id, amt, parent, depth)
 		local n = Node(id)
 		n.gross = n.gross + amt
 		n.parents[parent] = (n.parents[parent] or 0) + amt
-		local use = CP.Take(stock, id, amt, st.orePlan) -- "Только сумки": a regular stack — only the bags (CP.HaveFor)
+		local use = CP.Take(stock, id, amt, CP.BankFor(st)) -- "Только сумки": a regular stack — only the bags (CP.HaveFor)
 		local left = amt - use
 		if left <= 0 then return end
 		local pr = CP.Producer(id)
@@ -593,8 +605,9 @@ function CP.SaveEdit()
 	if st and st.orePlan and not SameContent(st, CP.snap) then st.orePlan = nil end
 	g.edit = nil
 	CP.sel, CP.prevSel, CP.snap, CP.snapOf = CP.prevSel or {}, nil, nil, nil
+	if st and st.farm then CP.FarmClean(st) end -- goals without a number are dropped
 	if st then -- empty stacks are not kept
-		local any = next(st.add) ~= nil
+		local any = next(st.add) ~= nil or st.gold ~= nil
 		for _, e in ipairs(st.list) do if e.n > 0 then any = true end end
 		if not any then CP.RemoveStack(CP.IndexOf(st)) end
 	end
@@ -668,6 +681,7 @@ function CP.Bump(sk, name, d)
 		CP.Print("сначала «Создать стек» или карандаш на стеке (вкладка «План»).")
 		return
 	end
+	if st.farm then CP.Print("в «Фарм» рецепты не добавляются — только руда.") return 0 end
 	for k, e in ipairs(st.list) do
 		if e.sk == sk and e.name == name then
 			e.n = e.n + d
@@ -690,8 +704,243 @@ function CP.AddMat(id, d)
 		CP.Print("сначала «Создать стек» или карандаш на стеке (вкладка «План»).")
 		return
 	end
+	if st.farm then -- shift+click while editing the farm: the item's "raw" goal
+		local one = CP.FarmSingleGoal(st, id)
+		CP.SetFarm(id, ((one and one.n) or 0) + d)
+		return
+	end
 	local v = (st.add[id] or 0) + d
 	st.add[id] = (v > 0) and v or nil
+	CP.Changed()
+end
+-- "Фарм": a stack of materials only (st.farm, goals in st.add, 0 — a row without a goal yet). Always last, so its
+-- goal is on top of what the other stacks need. create — make it if there is none
+function CP.FarmStack(create)
+	local g = CP.Goal()
+	for _, st in ipairs(g.stacks) do if st.farm then return st end end
+	if not create then return nil end
+	local st = { list = {}, add = {}, farm = true, time = time() }
+	g.stacks[#g.stacks + 1] = st
+	return st
+end
+-- How much of the item the crafts of the active stacks take, without "Фарм": farmed ore stays free for prospecting
+-- (the farm goal is how much to gather — it still counts for the bar, the shortage and the MapPlus route)
+function CP.CraftNeed(id)
+	local data, all = CP.Compute(), CP.MergedAll()
+	local n = all.nodes[id]
+	local v = n and n.gross or 0
+	for _, si in ipairs(data.order) do
+		local st, t = CP.Goal().stacks[si], data.trees[si]
+		if st.farm and t and t.nodes[id] then v = v - t.nodes[id].gross end
+	end
+	return math.max(0, v)
+end
+-- farm items in display order: ore as in CP.ORES, then the rest by id
+local function OrePos(id)
+	for i, o in ipairs(CP.ORES) do if o == id then return i end end
+	return 1000
+end
+function CP.FarmItems(st)
+	local out = {}
+	for id in pairs(st.add) do out[#out + 1] = id end
+	table.sort(out, function(a, b)
+		local pa, pb = OrePos(a), OrePos(b)
+		if pa ~= pb then return pa < pb end
+		return a < b
+	end)
+	return out
+end
+
+-- Farm goals by purpose: st.goals = { { id, kind, n } }. kind: "pros" — prospect n times (5 ore each), "bars" —
+-- n bars (CP.FARM_BAR: ore per bar), "raw" — n pieces. st.add[id] (ore in total) is derived from them; the loot
+-- counter st.got[id] is per ore and fills the goals in this order
+CP.FARM_KINDS = { "pros", "bars", "raw" }
+CP.FARM_KIND_NAME = { pros = "просеять", bars = "слитков", raw = "штук" }
+CP.FARM_BAR = { [36909] = { 36916, 1 }, [36912] = { 36913, 2 }, [36910] = { 41163, 2 } } -- cobalt, saronite, titanium
+local KIND_ORDER = { pros = 1, bars = 2, raw = 3 }
+function CP.FarmKindOk(id, kind)
+	if kind == "pros" then return CraftPlan_ProspectData and CraftPlan_ProspectData[id] ~= nil end
+	if kind == "bars" then return CP.FARM_BAR[id] ~= nil end
+	return true
+end
+-- pieces of the item one unit of the goal takes
+function CP.FarmPer(g)
+	if g.kind == "pros" then return 5 end
+	if g.kind == "bars" then return CP.FARM_BAR[g.id][2] end
+	return 1
+end
+-- st.goals from an old farm (st.add only) and st.add from st.goals
+local function Goals(st)
+	if not st.goals then
+		st.goals = {}
+		for id, n in pairs(st.add) do st.goals[#st.goals + 1] = { id = id, kind = "raw", n = n } end
+	end
+	return st.goals
+end
+local function Derive(st)
+	wipe(st.add)
+	for _, g in ipairs(Goals(st)) do st.add[g.id] = (st.add[g.id] or 0) + g.n * CP.FarmPer(g) end
+end
+-- goals in display order with their progress: { g, need (pieces), got (pieces credited), units (whole units) }
+function CP.FarmGoals(st)
+	local list = {}
+	for i, g in ipairs(Goals(st)) do list[#list + 1] = { g = g, i = i } end
+	table.sort(list, function(a, b)
+		local pa, pb = OrePos(a.g.id), OrePos(b.g.id)
+		if pa ~= pb then return pa < pb end
+		if a.g.id ~= b.g.id then return a.g.id < b.g.id end
+		return KIND_ORDER[a.g.kind] < KIND_ORDER[b.g.kind]
+	end)
+	local pool = {}
+	for _, x in ipairs(list) do
+		local id = x.g.id
+		if pool[id] == nil then pool[id] = st.got and st.got[id] or 0 end
+		local per = CP.FarmPer(x.g)
+		x.need = x.g.n * per
+		x.got = math.min(pool[id], x.need)
+		pool[id] = pool[id] - x.got
+		x.units = math.floor(x.got / per)
+		x.per = per
+	end
+	return list
+end
+-- "Фарм" is edited as a stack (pencil, Сохранить / Отмена): the existing one, or a new one (Отмена drops it)
+function CP.EditFarm()
+	local g = CP.Goal()
+	if g.edit then return end
+	local st = CP.FarmStack()
+	if st then CP.BeginEdit(CP.IndexOf(st)) return end
+	st = { list = {}, add = {}, goals = {}, farm = true, time = time() }
+	CP.snap, CP.snapOf, CP.prevSel = nil, st, CP.sel
+	g.stacks[#g.stacks + 1] = st
+	g.edit = #g.stacks
+	CP.sel = { [g.edit] = true }
+	CP.Changed()
+end
+local function EditedFarm()
+	local st = CP.Editing()
+	return st and st.farm and st or nil
+end
+local function HasOre(st, id)
+	for _, g in ipairs(Goals(st)) do if g.id == id then return true end end
+end
+-- a goal of the farm being edited: add (kind — the first one this ore has not got yet), n (nil — remove the goal)
+function CP.FarmGoalAdd(id, kind)
+	local st = EditedFarm()
+	if not st then return end
+	local goals = Goals(st)
+	if not kind then
+		for _, k in ipairs(CP.FARM_KINDS) do
+			local used
+			for _, g in ipairs(goals) do if g.id == id and g.kind == k then used = true end end
+			if not used and CP.FarmKindOk(id, k) then kind = k break end
+		end
+	end
+	if not kind then return end
+	st.got = st.got or {}
+	if not HasOre(st, id) then st.got[id] = 0 end -- a new ore counts from 0
+	goals[#goals + 1] = { id = id, kind = kind, n = 0 }
+	Derive(st)
+	CP.ChangedSettle()
+	return kind
+end
+function CP.FarmGoalSet(g, n)
+	local st = EditedFarm()
+	if not st then return end
+	local goals = Goals(st)
+	for i, x in ipairs(goals) do
+		if x == g then
+			if n then x.n = math.max(0, math.floor(n)) else table.remove(goals, i) end
+			break
+		end
+	end
+	if not HasOre(st, g.id) and st.got then st.got[g.id] = nil end
+	Derive(st)
+	CP.ChangedSettle()
+end
+-- purpose k for the goal: free for this ore (true) / taken by its other goal (false) / impossible (nil)
+function CP.FarmKindFree(g, k)
+	if not CP.FarmKindOk(g.id, k) then return nil end
+	local st = EditedFarm()
+	for _, x in ipairs(st and Goals(st) or {}) do if x ~= g and x.id == g.id and x.kind == k then return false end end
+	return true
+end
+function CP.FarmGoalSetKind(g, k)
+	local st = EditedFarm()
+	if not st or not CP.FarmKindFree(g, k) then return end
+	g.kind = k
+	Derive(st)
+	CP.ChangedSettle()
+end
+-- next purpose for the goal (one this ore has not got yet)
+function CP.FarmGoalKind(g)
+	local st = EditedFarm()
+	if not st then return end
+	local K = CP.FARM_KINDS
+	local i = KIND_ORDER[g.kind]
+	for step = 1, #K - 1 do
+		local k = K[(i - 1 + step) % #K + 1]
+		local used
+		for _, x in ipairs(Goals(st)) do if x ~= g and x.id == g.id and x.kind == k then used = true end end
+		if not used and CP.FarmKindOk(g.id, k) then g.kind = k; Derive(st); CP.ChangedSettle() return end
+	end
+end
+-- old API (the materials table, shift+click): the ore's only goal; an item without goals gets a "raw" one
+function CP.SetFarm(id, n)
+	local st = EditedFarm()
+	if not st then return end
+	local one
+	for _, g in ipairs(Goals(st)) do if g.id == id then if one then return end one = g end end
+	if not one then
+		if not n then return end
+		CP.FarmGoalAdd(id, "raw")
+		for _, g in ipairs(Goals(st)) do if g.id == id then one = g end end
+	end
+	CP.FarmGoalSet(one, n)
+end
+-- the ore has a single goal (its number can be edited in the materials table)
+function CP.FarmSingleGoal(st, id)
+	local one
+	for _, g in ipairs(Goals(st)) do if g.id == id then if one then return nil end one = g end end
+	return one
+end
+-- drop goals without a number (on Save)
+function CP.FarmClean(st)
+	local goals = Goals(st)
+	for i = #goals, 1, -1 do if goals[i].n <= 0 then table.remove(goals, i) end end
+	Derive(st)
+	if st.got then for id in pairs(st.got) do if not st.add[id] then st.got[id] = nil end end end
+end
+-- gold goal of the farm being edited (gold; 0/nil — none); set from none — counts from 0
+function CP.SetFarmGold(v)
+	local st = EditedFarm()
+	if not st then return end
+	v = v and math.max(0, math.floor(v)) or 0
+	if v > 0 and not st.gold then st.goldGot = 0 end
+	st.gold = v > 0 and v or nil
+	if not st.gold then st.goldGot = nil end
+	CP.ChangedSettle()
+end
+-- start the counter of an ore ("gold" — the gold goal) over
+function CP.ResetFarmGot(id)
+	local st = EditedFarm()
+	if not st then return end
+	if id == "gold" then st.goldGot = 0 else st.got = st.got or {}; st.got[id] = 0 end
+	CP.ChangedSettle()
+end
+-- "В фарм" from "План по руде": n pieces of the ore as its "raw" goal (outside editing)
+function CP.FarmAdd(id, n)
+	local g = CP.Goal()
+	if g.edit then CP.Print("сначала сохрани или отмени правку стека.") return end
+	local st = CP.FarmStack(true)
+	st.got = st.got or {}
+	if not HasOre(st, id) then st.got[id] = 0 end
+	local goals, raw = Goals(st), nil
+	for _, x in ipairs(goals) do if x.id == id and x.kind == "raw" then raw = x end end
+	if not raw then raw = { id = id, kind = "raw" }; goals[#goals + 1] = raw end
+	raw.n = math.max(1, math.floor(n))
+	Derive(st)
+	CP.Print("в фарм: " .. CP.ItemName(id) .. " " .. raw.n .. ".")
 	CP.Changed()
 end
 -- Recipe by name in your professions (for trainer/vendor buttons, Shift+click)

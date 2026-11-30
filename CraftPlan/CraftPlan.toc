@@ -2,7 +2,7 @@
 ## Title: CraftPlan
 ## Notes: Стеки крафта: что собрать, купить и создать, прирост навыка
 ## Notes-ruRU: Стеки крафта: что собрать, купить и создать, прирост навыка
-## Version: 2.1.44
+## Version: 2.3.2
 ## X-Sirus-Category: 15
 ## SavedVariables: WhereToGetDB
 ## SavedVariablesPerCharacter: CraftPlanDB
@@ -24,6 +24,7 @@ UI\Recipes.lua
 UI\Trips.lua
 UI\Bar.lua
 Prospect.lua
+Farm.lua
 OrePlan.lua
 UI\OrePlan.lua
 Hooks.lua

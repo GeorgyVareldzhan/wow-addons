@@ -182,6 +182,15 @@ function CP.DrawOrePlan(cv, y, Wd)
 	local btn = cv:Button("Создать стек из плана", 0, y + 2, nil, 22, { action = function() CP.OrePlanToStack(P) end })
 	btn:ClearAllPoints()
 	btn:SetPoint("TOPRIGHT", btn:GetParent(), "TOPLEFT", Wd - 10, y + 2)
+	-- "В фарм": the ore this plan still has to mine becomes the farm goal (instead of a stack, not together with it)
+	local mine = math.ceil((P.mined or 0) - 1e-9)
+	if mine > 0 then
+		local fb = cv:Button("В фарм", 0, y + 2, nil, 22, { title = "В фарм: " .. mine,
+			lines = { "Добыть " .. mine .. " " .. CP.ItemName(P.ore) .. " — цель фарма (счётчик с 0).", "Вместо стека из плана: вместе руда посчитается дважды." },
+			action = function() CP.FarmAdd(P.ore, mine) end })
+		fb:ClearAllPoints()
+		fb:SetPoint("TOPRIGHT", btn, "TOPLEFT", -6, 0)
+	end
 	y = y - 28
 	local x = Check(cv, X, y, useStock, "Используя всё из сумок", LABEL,
 		function() CP.orePlanStock = not useStock; CP.RefreshWindow() end, TIP_STOCK)

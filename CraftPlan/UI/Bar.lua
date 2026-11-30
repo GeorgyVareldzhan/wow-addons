@@ -287,7 +287,7 @@ function CP.RefreshBar()
 					end
 					return set
 				end
-				local function Reserve(ore) return all.nodes[ore] and all.nodes[ore].gross or 0 end
+				local function Reserve(ore) return CP.CraftNeed(ore) end
 				for _, c in ipairs(CP.ProspectPlan(gems, true, PrefFor, Reserve)) do
 					local ore = c.ore
 					local craft = all.nodes[ore] and all.nodes[ore].gross or 0
@@ -298,14 +298,21 @@ function CP.RefreshBar()
 					local lines = { "Есть " .. have .. " из " .. need .. ".", "Просеять " .. c.need / 5 .. " раз (в среднем " .. c.avg / 5 .. "): " .. table.concat(names, ", ") }
 					local veins = CP.VeinsFor and CP.VeinsFor(ore, need - have)
 					if veins then lines[#lines + 1] = "Жил обойти: около " .. veins end
-					if craft > 0 then lines[#lines + 1] = "На крафт: " .. craft end
+					local mine = CP.CraftNeed(ore)
+					if mine > 0 then lines[#lines + 1] = "На крафт: " .. mine end
+					if craft > mine then lines[#lines + 1] = "Фарм: " .. (craft - mine) end
 					-- ore over what the crafts of all stacks need (bars etc.): can be prospected without hurting them
-					local spare = math.max(0, have - craft)
+					local spare = math.max(0, have - mine)
 					lines[#lines + 1] = "Можно сейчас: " .. math.floor(spare / 5) .. " раз"
 					lines[#lines + 1] = "Правый щелчок — метки на карте."
 					list[#list + 1] = { tex = CP.ItemIcon(ore), count = veins or "", pct = math.min(1, have / math.max(1, need)),
 						border = have >= need and GREEN or RED, link = "item:" .. ore, lines = lines, where = ore }
 				end
+			end
+			-- ore only the farm needs has its goal icons (below) — not repeated here
+			local fs = CP.FarmStack()
+			for id in pairs(fs and not fs.off and fs.add or {}) do
+				if CP.CraftNeed(id) == 0 then skip[id] = true end
 			end
 			for _, id in ipairs(all.ord) do
 				local n = all.nodes[id]
@@ -329,6 +336,41 @@ function CP.RefreshBar()
 							lines = { x.prof .. ": можно создать " .. can .. " из " .. x.e.n .. ". Щелчок — выбрать в окне профессии." },
 							action = function() CP.SelectRecipe(x.prof, x.rec.name, can) end }
 					end
+				end
+			end
+		end
+		-- gold goal of "Фарм" (both modes), first on the bar: count — gold left
+		local farm = CP.FarmStack()
+		if farm and not farm.off and farm.gold then
+			local goal, got = farm.gold * 10000, farm.goldGot or 0
+			local left = math.max(0, goal - got)
+			local lg = math.floor(left / 10000 + 0.5)
+			local veins, sec = CP.FarmGoldEta(left)
+			local lines = { "Фарм: добыто на " .. CP.GoldText(got) .. " из " .. farm.gold .. "з." }
+			if left > 0 then
+				lines[#lines + 1] = "Осталось " .. lg .. "з" .. (veins and (": " .. CP.EtaText(veins, sec) .. (sec and " полёта" or "")) or "") .. "."
+			end
+			table.insert(list, 1, { tex = "Interface\\Icons\\INV_Misc_Coin_01", count = left > 0 and (lg >= 1000 and string.format("%.1fk", lg / 1000) or tostring(lg)) or "",
+				pct = math.min(1, got / math.max(1, goal)), border = left > 0 and RED or GREEN, lines = lines }) -- first: the bar has a limit
+		end
+		-- goals of "Фарм" (both modes), right after the gold: one icon per goal (bars — the bar's icon),
+		-- count — units left, below — the percent
+		if farm and not farm.off then
+			local pos = farm.gold and 2 or 1
+			for _, q in ipairs(CP.FarmGoals(farm)) do
+				local fg, id = q.g, q.g.id
+				if fg.n > 0 then
+					local left = q.need - q.got
+					local unitsLeft = fg.n - q.units
+					local kind = CP.FARM_KIND_NAME[fg.kind]
+					local veins, sec = CP.FarmEta(id, left)
+					local lines = { "Фарм: " .. CP.ItemName(id) .. " — " .. kind .. " " .. q.units .. " из " .. fg.n .. (q.per > 1 and (" (руды " .. q.got .. " из " .. q.need .. ")") or "") .. "." }
+					if left > 0 and veins then lines[#lines + 1] = "Осталось: " .. CP.EtaText(veins, sec) .. (sec and " полёта." or ".") end
+					lines[#lines + 1] = "Правый щелчок — метки на карте."
+					local tex = fg.kind == "bars" and CP.ItemIcon(CP.FARM_BAR[id][1]) or CP.ItemIcon(id)
+					table.insert(list, pos, { tex = tex, count = unitsLeft > 0 and tostring(unitsLeft) or "", pct = math.min(1, q.got / math.max(1, q.need)),
+						border = left > 0 and RED or GREEN, link = "item:" .. id, lines = lines, where = id })
+					pos = pos + 1
 				end
 			end
 		end

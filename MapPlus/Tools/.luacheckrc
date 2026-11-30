@@ -9,7 +9,7 @@ ignore = {
 
 -- Глобальные, которые аддон создаёт или меняет
 globals = {
-	"MapPlusDB", "MapPlusFogData", "MapPlusOreReset", "MapPlusOreContinue", "MapPlusOrePassed", "MapPlusOreProgress", "MapPlusOreFound", "MapPlusOreFinish", "MapPlusRouteMined", "MapPlusScouted", "MapPlusFollowZone", "MapPlusHeatRefresh", "SLASH_MAPPLUS1", "SlashCmdList",
+	"MapPlusDB", "MapPlusFogData", "MapPlusOreReset", "MapPlusOreContinue", "MapPlusOrePassed", "MapPlusOreProgress", "MapPlusOreFound", "MapPlusOreFinish", "MapPlusRouteMined", "MapPlusScouted", "MapPlusFollowZone", "MapPlusHeatRefresh", "MapPlusValue", "SLASH_MAPPLUS1", "SlashCmdList",
 }
 
 -- Только читаем: API и фреймы игры, другие аддоны, свои глобальные из других файлов и имена фреймов.

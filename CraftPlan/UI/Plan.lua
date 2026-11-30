@@ -114,6 +114,48 @@ local function KindOf(rec, rank)
 end
 
 ----------------------------------------------------------------------------------------------
+-- "Фарм" goal boxes: one EditBox per item (not pooled by the canvas: typing survives redraws)
+-- key: "t" — the tile, "m" — the materials table (both at once while editing). Boxes are hidden after the whole
+-- redraw (Refresh), not before: a box being typed in keeps its focus
+local farmBoxes, farmFocus, usedBox = {}, nil, {}
+local function FarmBox(key)
+	local b = farmBoxes[key]
+	if b then return b end
+	-- named: the template names its border textures "$parentLeft" etc.; unnamed, they become the globals Left/Middle/
+	-- Right and the template recolors the canvas buttons (UIPanelButtonTemplate, also unnamed) with the input frame
+	b = CreateFrame("EditBox", "CraftPlanFarmBox" .. key, content, "InputBoxTemplate")
+	b:SetAutoFocus(false)
+	b:SetNumeric(true)
+	b:SetMaxLetters(6)
+	b:SetWidth(44)
+	b:SetHeight(18)
+	b:SetJustifyH("CENTER")
+	-- applied while typing (not only on Enter): "Сохранить" right after typing keeps the number
+	local function Apply(self)
+		local v = tonumber(self:GetText() or "")
+		if v and self.set and v ~= self.cur and CP.Editing() then self.set(v) end
+	end
+	b:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+	b:SetScript("OnEscapePressed", function(self) self:SetText(tostring(self.cur or 0)); self:ClearFocus() end)
+	b:SetScript("OnEditFocusLost", Apply)
+	b:SetScript("OnTextChanged", Apply)
+	farmBoxes[key] = b
+	return b
+end
+-- a goal box at x, y (content coords): cur — the value now, set(v) — store a new one
+local function PlaceFarmBox(key, x, y, cur, set)
+	local box = FarmBox(key)
+	box.cur, box.set = cur, set
+	box:ClearAllPoints()
+	box:SetPoint("TOPLEFT", content, "TOPLEFT", x, y)
+	box:SetFrameLevel(content:GetFrameLevel() + 6)
+	if not box:HasFocus() then box:SetText(tostring(cur)) end
+	box:Show()
+	usedBox[key] = true
+	if farmFocus == key then farmFocus = nil; box:SetFocus(); box:HighlightText() end
+end
+
+----------------------------------------------------------------------------------------------
 -- Stack tiles
 local function DrawTiles(y, Wd, data)
 	local g = CP.Goal()
@@ -124,9 +166,12 @@ local function DrawTiles(y, Wd, data)
 	local chip = math.floor((TW - 16 - 4 * 3) / 5)
 	-- tile contents first, to get a common height
 	local tiles = {}
+	local farmSi
 	for _, si in ipairs(CP.StackOrder()) do
 		local st, t, num = g.stacks[si], data.trees[si], CP.StackNum(si)
-		if st.off or not t then
+		if st.farm then
+			farmSi = si
+		elseif st.off or not t then
 			-- switched off: number, professions and their skill only; out of all calculations
 			local profs, seen = {}, {}
 			for _, x in ipairs(CP.Entries(st)) do
@@ -162,8 +207,27 @@ local function DrawTiles(y, Wd, data)
 			empty = (#t.ents == 0 and not next(st.add)) }
 		end
 	end
+	-- "Фарм": rows of its items + the ore not in it yet (click — add)
+	local farm = farmSi and g.stacks[farmSi]
+	local farmGoals = farm and CP.FarmGoals(farm) or {}
+	local farmEdit = farmSi and farmSi == editSi
+	local addOres = {}
+	if farmEdit then
+		local kinds = {} -- ore that can still get a goal of another purpose
+		for _, x in ipairs(farmGoals) do kinds[x.g.id] = (kinds[x.g.id] or 0) + 1 end
+		for _, ore in ipairs(CP.ORES) do
+			local can = 0
+			for _, k in ipairs(CP.FARM_KINDS) do if CP.FarmKindOk(ore, k) then can = can + 1 end end
+			if (kinds[ore] or 0) < can then addOres[#addOres + 1] = ore end
+		end
+	end
+	local perRow = math.max(1, math.floor((TW - 16 + 3) / 23))
+	local goldRow = farm and (farm.gold or farmEdit)
+	local FROW = farmEdit and 54 or 38 -- a farm row: the item line and small lines under it (editing: purpose + counter)
+	local farmH = 10 + 20 + (#farmGoals + (goldRow and 1 or 0)) * FROW + (addOres[1] and (math.ceil(#addOres / perRow) * 23 + 4) or 0) + ((farmEdit and not farmGoals[1]) and 16 or 0) + 8
 	local TH = 120
 	for _, tl in ipairs(tiles) do TH = math.max(TH, tl.h) end
+	TH = math.max(TH, farmH)
 	local i = 0
 	local function Pos()
 		local c, r = i % cols, math.floor(i / cols)
@@ -250,6 +314,132 @@ local function DrawTiles(y, Wd, data)
 		end
 		end
 	end
+	do
+		local x, ty = Pos()
+		local sel = farmSi and CP.sel[farmSi]
+		local dim = (editSi and not farmEdit) and 0.6 or 1
+		local border = farmEdit and { 1, 0.82, 0 } or (sel and { 0.79, 0.64, 0.15 } or { 0.24, 0.2, 0.15 })
+		cv:Box(x, ty, TW, TH, { sel and 0.13 or 0.09, sel and 0.11 or 0.08, 0.06, dim }, { border[1], border[2], border[3], dim }, (sel or farmEdit) and 2 or 1)
+		cv:Text("Фарм", x + 8, ty - 8, "GameFontNormal", nil, nil, GOLD):SetAlpha(dim)
+		if not farmSi then
+			-- no farm yet: the tile is a "create" button
+			cv:Text("+", x, ty - TH / 2 + 30, "GameFontNormalHuge", TW, "CENTER", GOLD):SetAlpha(dim)
+			cv:Text("Задать фарм", x, ty - TH / 2 - 4, "GameFontNormal", TW, "CENTER", GOLD):SetAlpha(dim)
+			cv:Area(x, ty, TW, TH, { level = 1, hl = not editSi, action = function() CP.EditFarm() end })
+		elseif not farmEdit then
+			cv:Area(x, ty, TW, TH, { level = 1, action = function()
+				if editSi then return end
+				CP.sel[farmSi] = (not CP.sel[farmSi]) or nil
+				CP.RefreshWindow()
+			end })
+			if not editSi then
+				cv:Icon(W.TEX.pencil, x + TW - 26, ty - 6, 16, { level = 6, plain = true, title = "Редактировать фарм", action = function() CP.EditFarm() end })
+			end
+		end
+		local yy = ty - 30
+		local R = x + TW - 6
+		local SMALL = { 0.6, 0.55, 0.45 }
+		-- one row: icon, name, the goal (box with -/+ while editing, "got / goal" otherwise), under it: the counter
+		-- (editing, with a reset) or how far to go + the value of prospecting
+		local function FarmRow(o)
+			cv:Icon(o.tex, x + 8, yy, 20, { level = 3, alpha = dim, link = o.link, lines = o.lines, where = o.where })
+			if farmEdit then
+				cv:Icon(W.TEX.clear, R - 14, yy - 3, 14, { level = 6, plain = true, title = "Убрать цель", action = o.remove })
+				cv:PlusMinus("Plus", R - 34, yy - 2, function() o.set(o.goal + o.step * W.Step()) end, "Больше (Shift — ×10).")
+				PlaceFarmBox("t" .. o.key, R - 84, yy, o.goal, o.set)
+				cv:PlusMinus("Minus", R - 106, yy - 2, function() o.set(math.max(0, o.goal - o.step * W.Step())) end, "Меньше (Shift — ×10).")
+				cv:Text(o.name, x + 32, yy - 4, "GameFontHighlightSmall", math.max(20, TW - 148))
+				local cy = yy - 21
+				if o.goalRef then -- purpose: all three, the current one gold, a taken one (other goal of this ore) dim
+					local lx = x + 32
+					for _, k in ipairs(CP.FARM_KINDS) do
+						local free = CP.FarmKindFree(o.goalRef, k)
+						if free ~= nil then
+							local cur = o.goalRef.kind == k
+							local word = CP.FARM_KIND_NAME[k]
+							local col = cur and "|cffffd100" or (free and "|cffb0a890" or "|cff5a5448")
+							local kf = cv:Text(col .. word .. "|r", lx, cy, "GameFontHighlightSmall")
+							local kw = kf:GetStringWidth()
+							if cur then cv:Rect(lx, cy - 13, kw, 1, 1, 0.82, 0, 1) end
+							if not cur and free then
+								cv:Area(lx - 2, cy + 3, kw + 4, 15, { level = 5, hl = true, title = word,
+									lines = { k == "pros" and "Просеять N раз (по 5 руды)." or (k == "bars" and "N слитков." or "N штук руды.") },
+									action = function() CP.FarmGoalSetKind(o.goalRef, k) end })
+							end
+							lx = lx + kw + 10
+						end
+					end
+					cy = cy - 16
+				end
+				local fs = cv:Text("добыто " .. o.gotText, x + 32, cy, "GameFontDisableSmall")
+				cv:Icon(W.TEX.refresh, x + 32 + fs:GetStringWidth() + 4, cy + 2, 12, { level = 6, plain = true, title = "Считать заново с 0",
+					lines = o.resetTip, action = o.reset })
+			else
+				local col = o.goal > 0 and o.done and OK_GREEN or REDDISH
+				cv:Text(o.gotText .. " / " .. o.goalText, R - 90, yy - 4, "GameFontHighlightSmall", 90, "RIGHT", col):SetAlpha(dim)
+				cv:Text(o.name, x + 32, yy - 4, "GameFontHighlightSmall", math.max(20, TW - 128)):SetAlpha(dim)
+				cv:Text(o.sub or "", x + 32, yy - 21, "GameFontDisableSmall", TW - 40, nil, SMALL):SetAlpha(dim)
+			end
+			yy = yy - FROW
+		end
+		for _, q in ipairs(farmGoals) do
+			local fg, id = q.g, q.g.id
+			local kind = CP.FARM_KIND_NAME[fg.kind]
+			local left = q.need - q.got
+			local veins, sec = CP.FarmEta(id, left)
+			local lines = { CP.ItemName(id) .. ": " .. kind .. " " .. fg.n .. (q.per > 1 and (" (" .. q.need .. " шт.)") or ""),
+				"Добыто в счёт цели " .. q.got .. " из " .. q.need .. (left > 0 and (", осталось " .. left) or "") .. ".",
+				"Считается добыча с жил и мобов с момента, как руда поставлена в фарм. Руда идёт сначала на просеивание, потом на слитки, потом на штуки; что сверх всех целей — в золото." }
+			if left > 0 and veins then lines[#lines + 1] = "Осталось: " .. CP.EtaText(veins, sec) .. (sec and " полёта (темп поездок MapPlus)" or " (по шансам жил)") end
+			local sub = left > 0 and CP.EtaText(veins, sec) or "собрано"
+			if fg.kind == "pros" then
+				local pv, gems, times = CP.ProspectValue(id, q.need)
+				if pv then
+					lines[#lines + 1] = "Просеять " .. times .. " раз — в среднем на " .. CP.GoldText(pv) .. ":"
+					for k, gm in ipairs(gems) do
+						if k > 8 then break end
+						lines[#lines + 1] = "  " .. CP.ItemName(gm.id) .. " " .. string.format("%.1f", gm.n) .. (gm.value and (" — " .. CP.GoldText(gm.value)) or "")
+					end
+					sub = sub .. "  ≈ " .. CP.GoldText(pv)
+				end
+			elseif fg.kind == "bars" then
+				lines[#lines + 1] = CP.ItemName(CP.FARM_BAR[id][1]) .. ": " .. q.per .. " руды на слиток."
+			end
+			local name = CP.ItemName(id):gsub("%s*руда%s*", " "):gsub("^%s+", ""):gsub("%s+$", "") -- "Саронитовая"
+			FarmRow({ tex = CP.ItemIcon(id), link = "item:" .. id, where = id, lines = lines, key = id .. fg.kind, goal = fg.n, step = 1,
+				name = farmEdit and name or (name .. ": " .. kind), kind = kind,
+				gotText = farmEdit and tostring(farm.got and farm.got[id] or 0) or tostring(q.units), goalText = tostring(fg.n), done = left == 0, sub = sub,
+				resetTip = { "Счётчик всей " .. CP.ItemName(id) .. " (для всех её целей)." },
+				set = function(v) CP.FarmGoalSet(fg, v) end, remove = function() CP.FarmGoalSet(fg, nil) end,
+				reset = function() CP.ResetFarmGot(id) end, goalRef = fg })
+		end
+		if goldRow then
+			local goal = farm.gold or 0
+			local got = farm.goldGot or 0
+			local left = math.max(0, goal * 10000 - got)
+			local veins, sec = CP.FarmGoldEta(left)
+			FarmRow({ tex = "Interface\\Icons\\INV_Misc_Coin_01", name = farmEdit and "Золото" or "На продажу", key = "gold", goal = goal, step = 100,
+				lines = { "На продажу: добыча по ценам Auctionator (саронит — слитками, кристаллизованное — вечным).",
+					"Руда с целями фарма идёт сюда только сверх них; остальное (камни, кристаллы, прочее) — целиком.",
+					"Добыто на " .. CP.GoldText(got) .. " из " .. goal .. "з." },
+				gotText = CP.GoldText(got), goalText = goal .. "з", done = left == 0,
+				sub = left > 0 and CP.EtaText(veins, sec) or "собрано",
+				set = function(v) CP.SetFarmGold(v) end, remove = function() CP.SetFarmGold(0) end, reset = function() CP.ResetFarmGot("gold") end })
+		end
+		if farmEdit and not farmGoals[1] then
+			cv:Text("Выбери руду:", x + 8, yy - 2, "GameFontDisableSmall")
+			yy = yy - 16
+		end
+		for k, ore in ipairs(addOres) do
+			local cx = x + 8 + ((k - 1) % perRow) * 23
+			local cy = yy - math.floor((k - 1) / perRow) * 23
+			cv:Icon(CP.ItemIcon(ore), cx, cy, 20, { level = 3, link = "item:" .. ore, lines = { "Щелчок — добавить цель (просеять / слитков / штук)." },
+				action = function()
+					local kind = CP.FarmGoalAdd(ore)
+					if kind then farmFocus = "t" .. ore .. kind end
+				end })
+		end
+	end
 	-- "+ Создать стек"
 	local x, ty = Pos()
 	local dim = editSi and 0.6 or 1
@@ -322,11 +512,20 @@ local function DrawTable(y, Wd, M, data, list)
 		cv:Area(4, y + 2, Wd - 8, h, { hl = true, level = 1, where = id })
 		cv:Icon(CP.ItemIcon(id), x0, y - 2, 22, { link = "item:" .. id, lines = lines, where = id })
 		cv:Text(CP.ItemName(id), x0 + 28, y - 7, "GameFontHighlight", math.max(60, C.need - 50 - x0 - 28), nil, make > 0 and MADE or nil)
-		Num(need, C.need, y - 7)
+		local fg = editSt and editSt.farm and CP.FarmSingleGoal(editSt, id)
+		if fg and fg.kind == "raw" then
+			-- the farm being edited, the ore has one goal in pieces: its number right in the "Нужно" column
+			local function Set(v) CP.FarmGoalSet(fg, v) end
+			cv:PlusMinus("Minus", C.need - 42, y - 6, function() Set(math.max(0, fg.n - W.Step())) end, "Меньше (Shift — 10).")
+			PlaceFarmBox("m" .. id, C.need - 22, y - 4, fg.n, Set)
+			cv:PlusMinus("Plus", C.need + 24, y - 6, function() Set(fg.n + W.Step()) end, "Больше (Shift — 10).")
+		else
+			Num(need, C.need, y - 7)
+		end
 		Num(have, C.have, y - 7, low and LOW or nil)
 		Num(make > 0 and make or "-", C.make, y - 7, make > 0 and MADE or NONE)
 		if short > 0 then Num(short, C.short, y - 7, SHORT) elseif make == 0 then cv:Status("ok", C.short - 8, y - 6, 16) end
-		if editSt then
+		if editSt and not editSt.farm then
 			cv:PlusMinus("Plus", C.plus - 8, y - 6, function() CP.AddMat(id, W.Step()) end, "Добавить в стек на правке (Shift — 10).")
 			if editSt.add[id] then cv:PlusMinus("Minus", C.plus - 26, y - 6, function() CP.AddMat(id, -W.Step()) end, "Убрать (Shift — 10).") end
 		end
@@ -349,7 +548,7 @@ local function DrawTable(y, Wd, M, data, list)
 	local stock, alloc, sharedLines = {}, {}, {}
 	local curSt -- the stack whose recipe is being replayed: regular — bags only, "План по руде" — with the bank
 	local function Need(id, amt, depth, busy, owner, draw)
-		local h0 = CP.Take(stock, id, amt, curSt and curSt.orePlan)
+		local h0 = CP.Take(stock, id, amt, CP.BankFor(curSt))
 		local left = amt - h0
 		local pr = CP.Producer(id)
 		local make, short, times = 0, 0, 0
@@ -758,10 +957,10 @@ local function DrawPanel(y, Wd, data)
 	local setH = cv:Box(4, top, Wd - 8, 100, { 0.1, 0.085, 0.06 }, { 0.35, 0.29, 0.16 }) -- height is set at the end
 	-- title
 	local titleText
-	if #selIds == 1 then titleText = "Стек " .. CP.StackNum(selIds[1])
+	if #selIds == 1 then titleText = CP.Goal().stacks[selIds[1]].farm and "Фарм" or ("Стек " .. CP.StackNum(selIds[1]))
 	elseif #selIds > 1 then
 		local nums = {}
-		for _, si in ipairs(selIds) do nums[#nums + 1] = CP.StackNum(si) end
+		for _, si in ipairs(selIds) do nums[#nums + 1] = CP.Goal().stacks[si].farm and "фарм" or CP.StackNum(si) end
 		titleText = "Стеки " .. table.concat(nums, ", ")
 	else titleText = "Все стеки" end
 	y = y - 10
@@ -778,10 +977,11 @@ local function DrawPanel(y, Wd, data)
 		end
 		if not editSi then
 			local si = selIds[1]
+			local isFarm = CP.Goal().stacks[si].farm
 			cv:Button("Удалить", Wd - 110, y + 2, 100, 22, { color = { 1, 0.5, 0.45 }, action = function()
-				StaticPopup_Show("CRAFTPLAN_DROP_STACK", tostring(CP.StackNum(si)), nil, si)
+				StaticPopup_Show("CRAFTPLAN_DROP_STACK", isFarm and "«Фарм»" or tostring(CP.StackNum(si)), nil, si)
 			end })
-			cv:Button("Редактировать", Wd - 236, y + 2, 120, 22, { action = function() CP.BeginEdit(si) end })
+			cv:Button("Редактировать", Wd - 236, y + 2, 120, 22, { action = function() if isFarm then CP.EditFarm() else CP.BeginEdit(si) end end })
 		end
 	end
 	y = y - 30
@@ -870,13 +1070,14 @@ local function Refresh()
 	local Wd = math.max(600, scroll:GetWidth() - 4)
 	content:SetWidth(Wd)
 	cv:Reset()
+	wipe(usedBox)
 	local data = CP.Compute()
 	local y = -4
 	y = DrawTiles(y, Wd, data)
 	local _, editSi = CP.Editing()
 	if editSi then
 		cv:Box(0, y, Wd, 34, { 0.13, 0.11, 0.07 }, { 0.79, 0.64, 0.15 })
-		cv:Text("Правка: Стек " .. CP.StackNum(editSi), 10, y - 11, "GameFontNormal", Wd - 250, nil, GOLD)
+		cv:Text(CP.Goal().stacks[editSi].farm and "Правка: Фарм" or ("Правка: Стек " .. CP.StackNum(editSi)), 10, y - 11, "GameFontNormal", Wd - 250, nil, GOLD)
 		cv:Button("Сохранить", Wd - 112, y - 6, 100, 22, { action = function() CP.SaveEdit() end })
 		cv:Button("Отмена", Wd - 218, y - 6, 100, 22, { color = { 1, 1, 1 }, action = function() CP.CancelEdit() end })
 		y = y - 44
@@ -899,6 +1100,7 @@ local function Refresh()
 			y = y - 12
 		end
 	end
+	for k, b in pairs(farmBoxes) do if not usedBox[k] then b:Hide() end end
 	content:SetHeight(-y + 10)
 	scroll:UpdateScrollChildRect()
 end
