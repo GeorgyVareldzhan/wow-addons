@@ -361,6 +361,7 @@ local function AddItem(row, spellID, name, texture, pop)
 	f.icon:SetAlpha(1)
 	f.expiresAt = nil
 	f.active = nil
+	f.itemBuff = nil
 	f:SetAlpha(0)
 	f:Show()
 	row.items[#row.items + 1] = f
@@ -1137,9 +1138,63 @@ local function UpdateDefensive()
 	end
 end
 
+-- Эффекты от вещей (аксессуары, «Использовать» и срабатывания при ударах, зелья): ваши эффекты на вас
+-- длительностью до ITEM_BUFF_MAX с, которых нет в книге заклинаний и в талантах. В том же ряду, ключ — минус номер эффекта
+local UpdateItemBuffs
+do
+	local ITEM_BUFF_MAX = 60
+	-- эффекты талантов воина с названием не как у таланта: Победа, «Мощный удар!», Исступление
+	-- («Разрушительная команда»), глифы Реванша и Блока щитом
+	local NOT_ITEM = { [32216] = true, [46916] = true, [57518] = true, [57519] = true, [57520] = true,
+		[57521] = true, [57522] = true, [58363] = true, [58374] = true }
+	for _, id in ipairs(ACTIVE_BUFFS) do NOT_ITEM[id] = true end
+	for _, p in ipairs(PROCS) do if p.buff then NOT_ITEM[p.buff] = true end end
+	local talents -- названия талантов
+	local w = CreateFrame("Frame")
+	for _, e in ipairs({ "PLAYER_TALENT_UPDATE", "ACTIVE_TALENT_GROUP_CHANGED", "PLAYER_ENTERING_WORLD" }) do w:RegisterEvent(e) end
+	w:SetScript("OnEvent", function() talents = nil end)
+	local seen = {}
+	UpdateItemBuffs = function()
+		if not talents then
+			talents = {}
+			for tab = 1, GetNumTalentTabs() or 0 do
+				for i = 1, GetNumTalents(tab) or 0 do
+					local tn = GetTalentInfo(tab, i)
+					if tn then talents[tn] = true end
+				end
+			end
+		end
+		local now = GetTime()
+		wipe(seen)
+		for i = 1, 40 do
+			local name, _, icon, _, _, duration, expires, caster, _, _, spellId = UnitBuff("player", i)
+			if not name then break end
+			if spellId and caster == "player" and duration and duration > 0 and duration <= ITEM_BUFF_MAX
+				and expires and expires > now and not NOT_ITEM[spellId] and not talents[name]
+				and not GetSpellInfo(name) then -- GetSpellInfo(название) — только для заклинаний из книги
+				local key = -spellId
+				seen[key] = true
+				local f = kickRow.bySpell[key]
+				if not f then
+					f = AddItem(kickRow, key, name, icon, true)
+					f.active = true
+					f.key:SetText("")
+				end
+				f.removing = false
+				f.buffExpires = expires
+			end
+		end
+		for key, f in pairs(kickRow.bySpell) do
+			if f.itemBuff and not seen[key] then f.removing = true end
+		end
+		for key in pairs(seen) do kickRow.bySpell[key].itemBuff = true end
+	end
+end
+
 -- Действующие эффекты (ACTIVE_BUFFS): в ряду прерываний, ключ — минус номер заклинания
 -- (сама способность может стоять там же как защитная или прерывание)
 local function UpdateActive()
+	UpdateItemBuffs()
 	for _, spellID in ipairs(ACTIVE_BUFFS) do
 		local key = -spellID
 		local f = kickRow.bySpell[key]
@@ -1171,6 +1226,8 @@ local CD_MAX = 300     -- не короче — не показываем (Гл�
 -- базовая перезарядка способностей, которую таланты сокращают ниже CD_MIN (на случай, если подсказка
 -- её не даёт или показывает уже с талантом)
 local KNOWN_BASE = { [12294] = 6 } -- Смертельный удар: 6 с, «Улучшенный смертельный удар» — 5 с
+-- ячейки надетых вещей, чьи перезарядки показываем (любой длины): шея, пояс, перчатки, кольца, аксессуары, плащ
+local ITEM_SLOTS = { 13, 14, 2, 11, 12, 15, 10, 6 }
 local SIZE, GAP = 44, 8 -- размер, расстояние между значками
 local MAX = 10
 local frame = CreateFrame("Frame", "ProcAlertMyCDs", UIParent) -- точка отсчёта колонки, не двигается
@@ -1402,6 +1459,21 @@ tick:SetScript("OnUpdate", function(_, elapsed)
 				pool[n] = e
 				e.name, e.tex, e.start, e.duration, e.left = bn, BandageTex() or dtex, expires - dur, dur, expires - now
 				list[n] = e
+			end
+		end
+		-- надетые вещи с «Использовать»: аксессуары (шея, кольца, аксессуары, плащ), а также пояс и перчатки
+		if not test then
+			for _, slot in ipairs(ITEM_SLOTS) do
+				local start, duration, enable = GetInventoryItemCooldown("player", slot)
+				local link = start and start > 0 and enable ~= 0 and duration > GCD_MAX and GetInventoryItemLink("player", slot)
+				local name = link and GetItemInfo(link)
+				if name and start + duration > now then
+					n = n + 1
+					local e = pool[n] or {}
+					pool[n] = e
+					e.name, e.tex, e.start, e.duration, e.left = name, GetInventoryItemTexture("player", slot), start, duration, start + duration - now
+					list[n] = e
+				end
 			end
 		end
 		table.sort(list, ByLeft)
@@ -2199,6 +2271,18 @@ local PRIORITY = {
 	[GetSpellInfo(772) or "?"] = 3,   -- Кровопускание
 	[GetSpellInfo(7386) or "?"] = 2,  -- Раскол брони
 }
+-- «Оружие»: всегда первые три — Кровопускание, Подрезать сухожилия, Смертельный удар; затем остальные по PRIORITY
+local ARMS_PRIORITY = {
+	[GetSpellInfo(772) or "?"] = 13,   -- Кровопускание
+	[GetSpellInfo(1715) or "?"] = 12,  -- Подрезать сухожилия
+	[GetSpellInfo(12294) or "?"] = 11, -- Смертельный удар (ослабление исцеления)
+}
+-- «Оружие», цель — игрок: Смертельный удар, Подрезать сухожилия, Кровопускание
+local ARMS_PVP_PRIORITY = {
+	[GetSpellInfo(12294) or "?"] = 13, -- Смертельный удар
+	[GetSpellInfo(1715) or "?"] = 12,  -- Подрезать сухожилия
+	[GetSpellInfo(772) or "?"] = 11,   -- Кровопускание
+}
 local ROUND = "Interface\\CharacterFrame\\TempPortraitAlphaMask" -- белый круг
 -- Кровопускание и Подрезать сухожилия: у мобов справа, когда кончаются, — крупнее и мигают
 local ENDING_ALERT = { [GetSpellInfo(772) or "?"] = true, [GetSpellInfo(1715) or "?"] = true }
@@ -2354,6 +2438,7 @@ local function Sync(unit)
 		local _, _, pct = UnitDetailedThreatSituation(u, unit)
 		return pct and pct >= THREAT_WARN
 	end) or nil
+	e.player = UnitIsPlayer(unit) and true or nil -- игрок — порядок ослаблений для PvP
 	e.faceUnit = e.faceUnit or unit -- портрет снять при отрисовке, пока моб доступен по этой метке
 	syncN = syncN + 1
 	local debuffs = e.debuffs
@@ -2537,8 +2622,11 @@ end
 
 -- сравнения для сортировки — один раз, а не на каждом проходе
 local function BySeen(a, b) return a.seen > b.seen end
+local sortPvP -- строка, которую сейчас сортируем, — игрок
 local function ByPriority(a, b)
-	local sa, sb = PRIORITY[a] or 0, PRIORITY[b] or 0
+	local arms = Spec() == "arms" and (sortPvP and ARMS_PVP_PRIORITY or ARMS_PRIORITY) or nil
+	local sa = arms and arms[a] or PRIORITY[a] or 0
+	local sb = arms and arms[b] or PRIORITY[b] or 0
 	if sa ~= sb then return sa > sb end
 	return a < b
 end
@@ -2625,6 +2713,7 @@ frame:SetScript("OnUpdate", function(_, elapsed)
 
 		for k = #names, 1, -1 do names[k] = nil end
 		for name in pairs(e.debuffs) do names[#names + 1] = name end
+		sortPvP = e.player
 		table.sort(names, ByPriority)
 		-- у цели значки размером со срабатывания, промежуток TARGET_DEBUFF_GAP
 		local base = vertical and TARGET_DEBUFF_SIZE or ICON

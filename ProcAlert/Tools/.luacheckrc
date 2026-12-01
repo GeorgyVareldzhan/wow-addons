@@ -18,7 +18,7 @@ read_globals = {
 	"bit", "BOOKTYPE_SPELL", "C_NamePlate", "CanInspect", "CheckInteractDistance",
 	"COMBATLOG_OBJECT_REACTION_HOSTILE", "CreateFrame", "DEFAULT_CHAT_FRAME", "GameTooltip",
 	"GetActionInfo", "GetBindingKey", "GetBindingText", "GetBonusBarOffset", "GetContainerItemInfo",
-	"GetContainerItemLink", "GetContainerNumSlots", "GetInventoryItemLink", "GetInventoryItemTexture",
+	"GetContainerItemLink", "GetContainerNumSlots", "GetInventoryItemLink", "GetInventoryItemTexture", "GetInventoryItemCooldown",
 	"GetItemInfo", "GetMacroSpell", "GetNumPartyMembers", "GetNumRaidMembers", "GetNumSpellTabs",
 	"GetNumTalents", "GetNumTalentTabs", "GetShapeshiftForm", "GetShapeshiftFormInfo",
 	"GetSpellCooldown", "GetSpellInfo", "GetSpellName", "GetSpellTabInfo", "GetSpellTexture",
