@@ -1,0 +1,8 @@
+## Interface: 30300
+## Title: OloRun
+## Notes: Стрелка TomTom по кругу за саронитом в Озере Ледяных Оков и статистика
+## Notes-ruRU: Стрелка TomTom по кругу за саронитом в Озере Ледяных Оков и статистика
+## Version: 0.1.3
+## RequiredDeps: TomTom
+
+OloRun.lua
